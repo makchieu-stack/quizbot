@@ -25,6 +25,22 @@
 
 Подробная инструкция на русском — в `ИНСТРУКЦИЯ.txt`.
 
+## Запуск на сервере (Linux, Ubuntu/Debian)
+
+```bash
+git clone https://github.com/makchieu-stack/quizbot.git
+cd quizbot
+sudo bash deploy/install_server.sh
+```
+
+Скрипт ставит Python и библиотеки, спрашивает токен бота и Telegram ID владельца (сохраняет их в `.env` с правами 600) и запускает бота как службу systemd `wingsquizbot`: она стартует сама после перезагрузки и перезапускается при сбое.
+
+- Журнал: `journalctl -u wingsquizbot -f` или файл `bot.log`.
+- Обновить с GitHub и перезапустить: `sudo bash deploy/update_server.sh`.
+- Остановить: `sudo systemctl stop wingsquizbot`.
+
+Если бот одновременно запущен ещё где-то (например, на домашнем компьютере), вторая копия сама ждёт, пока первая выключится, — дублей не будет. С одинаковым `OWNER_ID` память о заданных вопросах и очках у всех копий общая.
+
 ## Файлы
 
 | Файл | Что это |
