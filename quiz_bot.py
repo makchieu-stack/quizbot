@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 import json
 import logging
 import os
+import platform
 import random
 import sys
 import time
@@ -54,6 +55,7 @@ DEFAULT_QUIZ_SIZE = 10            # вопросов в квизе по умол
 MAX_QUIZ_SIZE = 50
 APPEAL_WINDOW = 24 * 3600         # апелляцию можно подать в течение суток после ответа
 STARTED_AT = time.time()          # когда бот запущен: команды, отправленные раньше, не выполняем
+PC_ID = platform.node() or "pc"   # имя компьютера: фото актёров у каждого компьютера свои
 Q_COOLDOWN = 60                   # /q не чаще, чем раз в минуту (пока на вопрос никто не ответил)
 FETCH_PACKS = 5                   # сколько пакетов подкачивать, когда вопросы кончились
 RESERVE_TARGET = 100              # сколько незаданных вопросов держать про запас в каждом чате
@@ -75,7 +77,7 @@ HELP = (
     "а также «Угадай фильм по актёрам».\n\n"
     "/q — вопрос прямо сейчас (/q кино, /q чгк — из нужной темы)\n"
     "/answer — показать ответ\n"
-    "/top — таблица лидеров\n"
+    "/top — таблица лидеров, /base — сколько вопросов в базе\n"
     f"/quiz_start 10 — квиз из 10 вопросов (на каждый — до {QUIZ_STEP // 60} минут)\n"
     "/quiz_stop — остановить квиз\n"
     "/offer — раз в день бот сам предлагает сыграть квиз, обычно в то время, когда "
@@ -182,10 +184,12 @@ class Store:
             qs += load_json(f, {"questions": []}).get("questions", [])
         # фото актёров (fetch_photos.py): вопрос о кино задаём, только если есть фото всех актёров
         photos = load_json(HERE / "actors_photos.json", {})
+        self.movies_total = 0          # сколько вопросов о кино в custom_movies.json
         kept = []
         for q in qs:
             q.setdefault("category", "chgk")
             if q["category"] == "movies":
+                self.movies_total += 1
                 ph = photos.get(q["id"])
                 if not ph or [p["actor"] for p in ph] != q.get("actors", []) or \
                         not all((HERE / p["file"]).exists() for p in ph):
@@ -199,6 +203,10 @@ class Store:
             counts[q["category"]] = counts.get(q["category"], 0) + 1
         log.info("В базе вопросов: %d (%s)", len(self.questions),
                  ", ".join(f"{theme_name(k)}: {v}" for k, v in counts.items()))
+        self.movies_ready = counts.get("movies", 0)
+        if self.movies_total and not self.movies_ready:
+            log.warning("Вопросов о кино с фото нет: на этом компьютере не скачаны фото актёров. "
+                        "Бот скачает их сам (fetch_photos.py) — это займёт 15–20 минут.")
 
     def chat(self, chat_id: int) -> dict:
         c = self.state["chats"].setdefault(str(chat_id), {})
@@ -340,6 +348,43 @@ async def refresh_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     store.state["last_refresh"] = time.time()
     store.save()
     schedule_refresh(context.application)
+
+
+PHOTOS_RETRY = 7 * 86400          # если фото скачаны не все — пробовать снова раз в неделю
+PHOTOS_FIRST_DELAY = 60           # первая попытка — через минуту после запуска
+
+
+def photos_needed() -> bool:
+    if not store.movies_total or store.movies_ready >= store.movies_total:
+        return False
+    if not (HERE / "actors_photos.json").exists():
+        return True                                 # ни разу не скачивали на этом компьютере
+    last = store.state.get("photos_attempt", {}).get(PC_ID, 0)
+    return time.time() - last >= PHOTOS_RETRY
+
+
+async def photos_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Скачать фото актёров (fetch_photos.py) в фоне и перечитать базу."""
+    if not photos_needed():
+        return
+    store.state.setdefault("photos_attempt", {})[PC_ID] = time.time()
+    store.save()
+    before = store.movies_ready
+    log.info("Скачиваю фото актёров для вопросов о кино (fetch_photos.py), это 15–20 минут…")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(HERE / "fetch_photos.py"), cwd=str(HERE),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=60 * 60)
+        log.info("fetch_photos.py:\n%s", out.decode("utf-8", "replace")[-1500:])
+    except Exception:  # noqa: BLE001
+        log.exception("Не удалось скачать фото актёров")
+    store.reload_questions()
+    log.info("Вопросов о кино с фото: было %d, стало %d из %d", before, store.movies_ready, store.movies_total)
+
+
+def schedule_photos(app: Application) -> None:
+    app.job_queue.run_repeating(photos_job, interval=24 * 3600, first=PHOTOS_FIRST_DELAY, name="photos")
 
 
 def schedule_refresh(app: Application) -> None:
@@ -763,6 +808,27 @@ async def cmd_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await update.effective_message.reply_text("Сейчас нет открытого вопроса. /q — новый вопрос.")
             return
         await reveal(context.bot, chat_id, "📖 Ответ:")
+
+
+async def cmd_base(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Сколько вопросов в базе и сколько ещё не задано в этом чате."""
+    chat_id = update.effective_chat.id
+    chgk_all = sum(1 for q in store.questions.values() if q["category"] == "chgk")
+    chgk_left = len(store.unused(chat_id, "chgk"))
+    mv_left = len(store.unused(chat_id, "movies"))
+    lines = ["📚 <b>База вопросов</b>", "",
+             f"ЧГК: {chgk_all}, в этом чате ещё не задано — {chgk_left}",
+             f"Кино: {store.movies_ready} из {store.movies_total} готовы (с фото), "
+             f"не задано — {mv_left}"]
+    if store.movies_total and store.movies_ready < store.movies_total:
+        last = store.state.get("photos_attempt", {}).get(PC_ID)
+        if not store.movies_ready:
+            lines.append("\n⚠️ На этом компьютере ещё нет фото актёров, поэтому вопросов о кино нет.")
+        lines.append("Бот скачивает фото сам: " + (f"последняя попытка — {fmt_ts(last)}" if last
+                                                   else "первая попытка — через минуту после запуска")
+                     + ". У части актёров свободных фото нет — такие фильмы бот не задаёт.")
+    lines.append(f"\nТема чата: {theme_name(store.chat(chat_id)['theme'])} (/theme)")
+    await update.effective_message.reply_html("\n".join(lines))
 
 
 async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1333,6 +1399,7 @@ async def post_init(app: Application) -> None:
         ("q", "Вопрос прямо сейчас"),
         ("answer", "Показать ответ"),
         ("top", "Таблица лидеров"),
+        ("base", "Сколько вопросов в базе"),
         ("quiz_start", "Квиз из N вопросов: /quiz_start 10"),
         ("quiz_stop", "Остановить квиз"),
         ("offer", "Предложения сыграть квиз: /offer on|off"),
@@ -1342,6 +1409,7 @@ async def post_init(app: Application) -> None:
     ])
     await restore_jobs(app)
     schedule_refresh(app)
+    schedule_photos(app)
     me = await app.bot.get_me()
     log.info("Бот @%s запущен. Остановить — Ctrl+C", me.username)
 
@@ -1385,6 +1453,7 @@ def main() -> None:
     app.add_handler(CommandHandler("q", fresh_only(cmd_q)))
     app.add_handler(CommandHandler("answer", fresh_only(cmd_answer)))
     app.add_handler(CommandHandler("top", fresh_only(cmd_top)))
+    app.add_handler(CommandHandler("base", fresh_only(cmd_base)))
     app.add_handler(CommandHandler("quiz_start", fresh_only(cmd_quiz_start)))
     app.add_handler(CommandHandler("quiz_stop", fresh_only(cmd_quiz_stop)))
     app.add_handler(CommandHandler("offer", fresh_only(cmd_offer)))
