@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Обновить бота на сервере с GitHub и перезапустить:  sudo bash deploy/update_server.sh
 set -euo pipefail
-BOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+BOT_DIR="${BOT_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 RUN_USER="$(stat -c %U "$BOT_DIR/quiz_bot.py")"
 cd "$BOT_DIR"
 sudo -u "$RUN_USER" git pull --ff-only
